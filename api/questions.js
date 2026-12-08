@@ -1,6 +1,6 @@
 const QUESTIONS_PER_QUIZ = 5;
 const OPTION_KEYS = ["A", "B", "C", "D"];
-const GEMINI_MODEL = "gemini-2.5-flash";
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 function normalizeQuestionText(text) {
   return text.trim().toLowerCase();
