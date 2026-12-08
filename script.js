@@ -2,10 +2,11 @@
  * Five-Question Quiz Application
  * EdBytes Full Stack Development Internship - Milestone 4
  *
- * Presents five fixed multiple-choice questions from a local question bank.
+ * Generates five new multiple-choice questions through the server-side API.
  */
 
 const QUESTIONS_PER_QUIZ = 5;
+const MAX_QUESTION_HISTORY = 40;
 
 const questionBank = [
   {
@@ -179,6 +180,7 @@ const questionBank = [
 let quizQuestions = [];
 let userAnswers = {};
 let isSubmitted = false;
+let askedQuestionTexts = [];
 
 // DOM Elements
 const quizForm = document.getElementById("quiz-form");
@@ -201,12 +203,173 @@ const percentageStatEl = document.getElementById("percentage-stat");
 const restartBtn = document.getElementById("restart-btn");
 
 /**
- * Load the fixed set of five questions.
+ * Normalize question text for duplicate checking.
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeQuestionText(text) {
+  return text.trim().toLowerCase();
+}
+
+/**
+ * Validate questions returned by the same-origin API.
+ * @param {unknown} questions
+ * @returns {Array}
+ */
+function validateGeneratedQuestions(questions) {
+  if (!Array.isArray(questions) || questions.length !== QUESTIONS_PER_QUIZ) {
+    throw new Error("Gemini did not return exactly five questions.");
+  }
+
+  const keys = ["A", "B", "C", "D"];
+  const seen = new Set(askedQuestionTexts.map(normalizeQuestionText));
+  const normalized = questions.map((item, index) => {
+    if (
+      !item ||
+      typeof item.question !== "string" ||
+      !item.question.trim() ||
+      !Array.isArray(item.options) ||
+      item.options.length !== keys.length ||
+      !keys.includes(item.correctAnswer)
+    ) {
+      throw new Error(`Gemini returned an invalid question (${index + 1}).`);
+    }
+
+    const options = item.options.map((option, optionIndex) => {
+      if (
+        !option ||
+        option.key !== keys[optionIndex] ||
+        typeof option.text !== "string" ||
+        !option.text.trim()
+      ) {
+        throw new Error(`Gemini returned invalid options for question ${index + 1}.`);
+      }
+      return { key: option.key, text: option.text.trim() };
+    });
+
+    const normalizedText = normalizeQuestionText(item.question);
+    if (seen.has(normalizedText)) {
+      throw new Error("Gemini repeated a question from this quiz session.");
+    }
+    seen.add(normalizedText);
+
+    return {
+      id: Date.now() + index,
+      question: item.question.trim(),
+      options,
+      correctAnswer: item.correctAnswer,
+    };
+  });
+
+  return normalized;
+}
+
+/**
+ * Request a new question set without exposing the Gemini key to the browser.
+ * @returns {Promise<Array>}
+ */
+async function requestGeneratedQuestions() {
+  let response;
+  try {
+    response = await fetch("/api/questions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        previousQuestions: askedQuestionTexts.slice(-MAX_QUESTION_HISTORY),
+      }),
+    });
+  } catch {
+    throw new Error("Could not connect to the quiz API.");
+  }
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error("The quiz API returned an unreadable response.");
+  }
+
+  if (!response.ok) {
+    const message =
+      result && typeof result.error === "string"
+        ? result.error
+        : `Question generation failed with status ${response.status}.`;
+    throw new Error(message);
+  }
+
+  return validateGeneratedQuestions(result && result.questions);
+}
+
+/**
+ * Shuffle an array using Fisher-Yates algorithm.
+ * @param {Array} items
+ * @returns {Array}
+ */
+function shuffleArray(items) {
+  const shuffled = [...items];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[swapIndex]] = [
+      shuffled[swapIndex],
+      shuffled[index],
+    ];
+  }
+  return shuffled;
+}
+
+/**
+ * Pick a visibly announced local fallback if Gemini is unavailable.
+ * @returns {Array}
+ */
+function pickFallbackQuestions() {
+  const asked = new Set(askedQuestionTexts.map(normalizeQuestionText));
+  let available = questionBank.filter(
+    (item) => !asked.has(normalizeQuestionText(item.question))
+  );
+  if (available.length < QUESTIONS_PER_QUIZ) {
+    available = questionBank;
+  }
+
+  return shuffleArray(available)
+    .slice(0, QUESTIONS_PER_QUIZ)
+    .map((item, index) => ({ ...item, id: Date.now() + index }));
+}
+
+/**
+ * Load five new questions and report API failures while keeping the quiz usable.
  */
 async function loadNewQuiz() {
-  quizQuestions = questionBank.slice(0, QUESTIONS_PER_QUIZ);
+  quizQuestions = [];
+  userAnswers = {};
+  submitBtn.disabled = true;
+  questionsContainer.innerHTML = `
+    <div class="loading-card" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <p>Generating 5 fresh questions for you...</p>
+    </div>
+  `;
+  hideWarning();
+
+  try {
+    quizQuestions = await requestGeneratedQuestions();
+    askedQuestionTexts = [
+      ...askedQuestionTexts,
+      ...quizQuestions.map((item) => item.question),
+    ].slice(-MAX_QUESTION_HISTORY);
+  } catch (error) {
+    console.error("Gemini question generation failed:", error.message);
+    quizQuestions = pickFallbackQuestions();
+    askedQuestionTexts = [
+      ...askedQuestionTexts,
+      ...quizQuestions.map((item) => item.question),
+    ].slice(-MAX_QUESTION_HISTORY);
+    warningText.textContent = `${error.message} Showing sample questions instead. Gemini questions require the Vercel API endpoint and a GEMINI_API_KEY environment variable.`;
+    warningMessage.hidden = false;
+  }
+
   renderQuestions();
   updateProgress();
+  submitBtn.disabled = false;
 }
 
 /**
